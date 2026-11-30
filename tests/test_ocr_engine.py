@@ -88,16 +88,27 @@ def test_financial_detector_rules():
         {"text": "Summer Music Festival", "type": "text"},
         {"text": "June 12, 2026", "type": "date"},
     ]
-    assert detect_financial_document(non_financial)["isFinancial"] is False
+    built_in_res = detect_financial_document(non_financial, uploaded=False)
+    assert built_in_res["isFinancial"] is False
+    assert built_in_res["requiresSampleWatermark"] is False
+
+    # Uploaded images fail closed and always require the sample watermark
+    uploaded_res = detect_financial_document(non_financial, uploaded=True)
+    assert uploaded_res["isFinancial"] is False
+    assert uploaded_res["requiresSampleWatermark"] is True
 
     financial = [
         {"text": "Payment Confirmation", "type": "text"},
         {"text": "$42.00", "type": "amount"},
     ]
-    assert detect_financial_document(financial)["isFinancial"] is True
+    fin_res = detect_financial_document(financial, uploaded=False)
+    assert fin_res["isFinancial"] is True
+    assert fin_res["requiresSampleWatermark"] is True
 
 
-def test_flask_api_endpoints():
+def test_flask_api_endpoints(monkeypatch):
+    flask_app.ANALYZE_LIMITER.reset()
+    flask_app.INPAINT_LIMITER.reset()
     client = flask_app.app.test_client()
 
     r_index = client.get("/")
@@ -110,6 +121,19 @@ def test_flask_api_endpoints():
     assert health["status"] == "ok"
     assert health["mode"] == "local-python"
 
+    # Health endpoint must not leak internal exception strings when Tesseract fails
+    def _boom():
+        raise RuntimeError("/internal/secret/path failure")
+
+    monkeypatch.setattr(flask_app.pytesseract, "get_tesseract_version", _boom)
+    r_degraded = client.get("/api/health")
+    assert r_degraded.status_code == 200
+    degraded = r_degraded.get_json()
+    assert degraded["status"] == "degraded"
+    assert degraded["tesseract"] == "unavailable"
+    assert "/internal/secret/path" not in str(degraded)
+    monkeypatch.undo()
+
     # Reject non-image upload cleanly
     r_bad = client.post(
         "/api/analyze",
@@ -119,7 +143,7 @@ def test_flask_api_endpoints():
     assert r_bad.status_code == 400
     assert "error" in r_bad.get_json()
 
-    # Valid analysis upload
+    # Valid analysis upload fails closed on sample watermarking
     raw = (SAMPLES_DIR / "product-card.png").read_bytes()
     r_ok = client.post(
         "/api/analyze",
@@ -129,6 +153,7 @@ def test_flask_api_endpoints():
     assert r_ok.status_code == 200
     payload = r_ok.get_json()
     assert len(payload["fields"]) >= 8
+    assert payload["financialDetection"]["requiresSampleWatermark"] is True
 
     # Inpaint region endpoint
     r_patch = client.post(
@@ -145,3 +170,19 @@ def test_flask_api_endpoints():
     assert r_patch.status_code == 200
     patch_json = r_patch.get_json()
     assert patch_json["patchDataUrl"].startswith("data:image/png;base64,")
+
+
+def test_rate_limiting_enforced():
+    tight_limiter = flask_app.SlidingWindowRateLimiter(max_requests=2, window_seconds=60.0)
+    orig = flask_app.ANALYZE_LIMITER
+    flask_app.ANALYZE_LIMITER = tight_limiter
+    try:
+        client = flask_app.app.test_client()
+        for _ in range(2):
+            r = client.post("/api/analyze")
+            assert r.status_code == 400
+        r_limited = client.post("/api/analyze")
+        assert r_limited.status_code == 429
+        assert "Retry-After" in r_limited.headers
+    finally:
+        flask_app.ANALYZE_LIMITER = orig

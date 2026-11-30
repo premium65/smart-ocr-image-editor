@@ -95,6 +95,8 @@
     width: 0,
     height: 0,
     cleanBaseDataUrl: null,
+    isUserUpload: false,
+    serverRequiresWatermark: false,
     serverFinancial: false,
     financialReasons: [],
     fields: [],
@@ -268,12 +270,16 @@
   }
 
   function evaluateFinancialProtection() {
-    if (state.serverFinancial) {
+    // Fail-closed: every user-uploaded image is always visibly marked in previews and exports
+    // so receipts, transfers, or confirmations in any language or layout cannot bypass watermarking.
+    if (state.isUserUpload || state.serverRequiresWatermark || state.serverFinancial) {
       return {
         isFinancial: true,
         reasons: state.financialReasons.length
           ? state.financialReasons
-          : ["Payment confirmation or financial transaction design detected."],
+          : [
+              "Uploaded images remain visibly marked as samples in previews and exports to prevent forged receipts or confirmations.",
+            ],
       };
     }
     const combined = state.fields
@@ -442,11 +448,18 @@
     };
   }
 
-  function applyAnalysisResult(analysis) {
+  function applyAnalysisResult(analysis, { preserveSamplePolicy = false } = {}) {
     state.width = analysis.width || state.imageEl.naturalWidth;
     state.height = analysis.height || state.imageEl.naturalHeight;
     state.cleanBaseDataUrl = analysis.cleanBaseDataUrl || null;
     state.serverFinancial = Boolean(analysis.financialDetection?.isFinancial);
+    state.serverRequiresWatermark = preserveSamplePolicy
+      ? Boolean(analysis.financialDetection?.isFinancial)
+      : Boolean(
+          analysis.financialDetection?.requiresSampleWatermark ??
+            analysis.financialDetection?.isFinancial ??
+            true
+        );
     state.financialReasons = analysis.financialDetection?.reasons || [];
 
     const normalized = (analysis.fields || []).map(normalizeFieldFromServer);
@@ -485,6 +498,8 @@
       state.fields = [];
       state.initialFields = [];
       state.selectedFieldId = null;
+      state.isUserUpload = true;
+      state.serverRequiresWatermark = true;
       state.serverFinancial = false;
       state.financialReasons = [];
       state.cleanBaseDataUrl = null;
@@ -506,7 +521,7 @@
     }
   }
 
-  async function runOcrOnCurrentFile() {
+  async function runOcrOnCurrentFile({ preserveSamplePolicy = false } = {}) {
     if (!state.file) return;
 
     if (!state.backendAvailable) {
@@ -538,7 +553,7 @@
         throw new Error(payload.error || `OCR scan failed (HTTP ${resp.status}).`);
       }
 
-      await applyAnalysisResult(payload);
+      await applyAnalysisResult(payload, { preserveSamplePolicy });
       if (state.fields.length === 0) {
         showAlert(
           "No readable text was detected automatically. You can click '+ Region' to draw an editable text box anywhere on the image.",
@@ -575,6 +590,8 @@
       state.imageEl = img;
       state.width = img.naturalWidth;
       state.height = img.naturalHeight;
+      state.isUserUpload = sampleKey === "payment-sample";
+      state.serverRequiresWatermark = sampleKey === "payment-sample";
       state.compareOriginal = false;
       state.drawMode = false;
 
@@ -583,9 +600,9 @@
       renderCanvas();
 
       if (state.backendAvailable) {
-        await runOcrOnCurrentFile();
+        await runOcrOnCurrentFile({ preserveSamplePolicy: true });
       } else {
-        await applyAnalysisResult(fallback.analysis);
+        await applyAnalysisResult(fallback.analysis, { preserveSamplePolicy: true });
       }
     } catch (err) {
       showAlert(err.message || "Failed to load sample design.");
@@ -1592,7 +1609,9 @@ ${financialLockedBanner}
     el.undoBtn.addEventListener("click", undo);
     el.redoBtn.addEventListener("click", redo);
     el.resetAllBtn.addEventListener("click", resetAllFields);
-    el.rescanBtn.addEventListener("click", runOcrOnCurrentFile);
+    el.rescanBtn.addEventListener("click", () =>
+      runOcrOnCurrentFile({ preserveSamplePolicy: !state.isUserUpload })
+    );
 
     el.toggleGuidesBtn.addEventListener("click", () => {
       state.showGuides = !state.showGuides;

@@ -219,7 +219,7 @@ def main() -> None:
     for key, label, path, fn in samples:
         fn(path)
         raw = path.read_bytes()
-        analysis = analyze_image(raw)
+        analysis = analyze_image(raw, uploaded=(key == "payment-sample"))
         fallback_bundle[key] = {
             "id": key,
             "label": label,

@@ -427,8 +427,8 @@ def classify_field_type(text: str) -> str:
     return "text"
 
 
-def detect_financial_document(fields: list[dict[str, Any]]) -> dict[str, Any]:
-    """Detect whether the scanned image is a payment confirmation or financial transaction design."""
+def detect_financial_document(fields: list[dict[str, Any]], uploaded: bool = True) -> dict[str, Any]:
+    """Detect payment/financial signals and enforce fail-closed sample watermarking on uploads."""
     full_text = " ".join(f["text"] for f in fields).lower()
     reasons: list[str] = []
 
@@ -448,8 +448,17 @@ def detect_financial_document(fields: list[dict[str, Any]]) -> dict[str, Any]:
     elif len(matched_keywords) >= 4:
         reasons.append(f"Detected multiple financial terms ({', '.join(matched_keywords[:5])})")
 
+    is_financial = len(reasons) > 0
+    # Fail-closed: every uploaded image carries the sample watermark regardless of OCR phrasing/language
+    requires_watermark = bool(uploaded or is_financial)
+    if requires_watermark and not reasons:
+        reasons.append(
+            "Uploaded images are automatically marked as samples in previews and exports to prevent forged receipts or confirmations"
+        )
+
     return {
-        "isFinancial": len(reasons) > 0,
+        "isFinancial": is_financial,
+        "requiresSampleWatermark": requires_watermark,
         "reasons": reasons,
         "requiredLabel": "SAMPLE — NOT A REAL PAYMENT",
     }
@@ -729,7 +738,7 @@ def _analyze_field_appearance(
     return field, patch_mask, patch_bounds
 
 
-def analyze_image(raw_bytes: bytes) -> dict[str, Any]:
+def analyze_image(raw_bytes: bytes, uploaded: bool = True) -> dict[str, Any]:
     """Run full local OCR + visual appearance analysis + OpenCV background reconstruction."""
     rgb_img, fmt = decode_uploaded_image(raw_bytes)
     img_h, img_w = rgb_img.shape[:2]
@@ -773,7 +782,7 @@ def analyze_image(raw_bytes: bytes) -> dict[str, Any]:
     else:
         clean_rgb = rgb_img
 
-    financial = detect_financial_document(fields)
+    financial = detect_financial_document(fields, uploaded=uploaded)
 
     return {
         "width": img_w,
