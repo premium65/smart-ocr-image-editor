@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart OCR Image Editor</title>
+  <link rel="stylesheet" href="static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7V4h3" />
+              <path d="M20 7V4h-3" />
+              <path d="M4 17v3h3" />
+              <path d="M20 17v3h-3" />
+              <path d="M8 9h8" />
+              <path d="M12 9v7" />
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <h1>Smart OCR Image Editor</h1>
+            <span id="engineStatus" class="engine-pill engine-checking">Checking local OCR…</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <input
+          type="file"
+          id="fileInput"
+          accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+          hidden
+        />
+        <button id="uploadBtn" class="btn btn-primary" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          Upload Image
+        </button>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <button id="undoBtn" class="btn btn-ghost" type="button" disabled title="Undo (Ctrl+Z)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7v6h6" />
+            <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+          </svg>
+          Undo
+        </button>
+        <button id="redoBtn" class="btn btn-ghost" type="button" disabled title="Redo (Ctrl+Shift+Z)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 7v6h-6" />
+            <path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13" />
+          </svg>
+          Redo
+        </button>
+        <button id="resetAllBtn" class="btn btn-ghost" type="button" disabled title="Reset all edited fields">
+          Reset
+        </button>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <button id="toggleGuidesBtn" class="btn btn-ghost active" type="button" disabled title="Show or hide detected field outlines">
+          Guides
+        </button>
+        <button id="compareBtn" class="btn btn-ghost" type="button" disabled title="Toggle original image comparison">
+          Compare
+        </button>
+        <button id="addRegionBtn" class="btn btn-ghost" type="button" disabled title="Draw a box on the image to create an editable field manually">
+          + Region
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <div class="export-group">
+          <button id="exportPngBtn" class="btn btn-secondary" type="button" disabled>PNG</button>
+          <button id="exportJpgBtn" class="btn btn-secondary" type="button" disabled>JPG</button>
+          <button id="exportHtmlBtn" class="btn btn-accent" type="button" disabled>Editable HTML</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Error / Status Toast Bar -->
+    <div id="alertBanner" class="alert-banner hidden" role="alert">
+      <span id="alertMessage"></span>
+      <button id="alertDismiss" class="alert-close" type="button" aria-label="Dismiss">&times;</button>
+    </div>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- Left/Center Visual Canvas Area -->
+      <section class="stage-column">
+        <!-- Active Image Metadata & Zoom Bar -->
+        <div id="stageBar" class="stage-bar hidden">
+          <div class="stage-meta">
+            <span id="fileNameLabel" class="meta-filename"></span>
+            <span id="dimensionsLabel" class="meta-chip"></span>
+            <span id="fieldStatsLabel" class="meta-chip"></span>
+            <span id="financialBadge" class="financial-pill hidden">
+              SAMPLE — NOT A REAL PAYMENT
+            </span>
+          </div>
+          <div class="stage-controls">
+            <button id="rescanBtn" class="btn btn-xs btn-ghost" type="button" title="Re-run OCR detection on the current image">
+              Re-scan OCR
+            </button>
+            <div class="zoom-controls">
+              <button id="zoomOutBtn" class="btn btn-xs btn-ghost" type="button" aria-label="Zoom out">&minus;</button>
+              <button id="zoomFitBtn" class="btn btn-xs btn-ghost" type="button">Fit</button>
+              <span id="zoomLabel" class="zoom-value">100%</span>
+              <button id="zoomInBtn" class="btn btn-xs btn-ghost" type="button" aria-label="Zoom in">+</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Empty State / Dropzone + Sample Gallery -->
+        <div id="emptyState" class="empty-state">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload an image">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <polyline points="21 15 16 10 5 21" />
+              </svg>
+            </div>
+            <h2>Drop an image to make its text editable</h2>
+            <p>
+              Supports <strong>PNG, JPG, JPEG, and WebP</strong> (or paste with <kbd>Ctrl</kbd>+<kbd>V</kbd>).
+              Text, numbers, dates, times, amounts, fonts, colors, and backgrounds are analyzed automatically.
+            </p>
+            <button id="dropzoneBrowseBtn" class="btn btn-primary btn-lg" type="button">
+              Choose Image
+            </button>
+          </div>
+
+          <div class="samples-section">
+            <div class="samples-header">
+              <h3>Or load a sample design</h3>
+              <span>Test live OCR detection, background reconstruction, and export immediately</span>
+            </div>
+            <div class="samples-grid">
+              <button class="sample-card" type="button" data-sample="payment-sample">
+                <div class="sample-thumb">
+                  <img src="static/samples/payment-sample.png" alt="Payment Confirmation sample design" />
+                  <span class="sample-flag">Auto-marked Sample</span>
+                </div>
+                <div class="sample-info">
+                  <strong>Payment Confirmation</strong>
+                  <span>Amounts, dates, times, IDs &amp; mandatory sample watermark</span>
+                </div>
+              </button>
+
+              <button class="sample-card" type="button" data-sample="event-poster">
+                <div class="sample-thumb">
+                  <img src="static/samples/event-poster.png" alt="Event Summit Poster sample design" />
+                </div>
+                <div class="sample-info">
+                  <strong>Event Summit Poster</strong>
+                  <span>Light typography on dark gradient with OpenCV inpainting</span>
+                </div>
+              </button>
+
+              <button class="sample-card" type="button" data-sample="product-card">
+                <div class="sample-thumb">
+                  <img src="static/samples/product-card.png" alt="Product Specification Card sample design" />
+                </div>
+                <div class="sample-info">
+                  <strong>Product Spec Card</strong>
+                  <span>Multi-column specs, SKU numbers, pricing &amp; dates</span>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Interactive Canvas Stage -->
+        <div id="canvasViewport" class="canvas-viewport hidden">
+          <div id="canvasContainer" class="canvas-container">
+            <canvas id="editorCanvas"></canvas>
+            <!-- Direct-on-canvas inline editor (shown only while double-clicking a field) -->
+            <input
+              id="inlineCanvasInput"
+              class="inline-canvas-input hidden"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <!-- Comparing indicator pill -->
+            <div id="compareBadge" class="compare-badge hidden">Viewing Original Image</div>
+            <!-- Manual region drawing hint -->
+            <div id="drawModeHint" class="draw-mode-hint hidden">
+              Drag on the image to select a text region &middot; Press Esc to cancel
+            </div>
+          </div>
+
+          <!-- Scanning Progress Overlay (original image remains visible underneath) -->
+          <div id="scanOverlay" class="scan-overlay hidden" aria-live="polite">
+            <div class="scan-card">
+              <div class="spinner" aria-hidden="true"></div>
+              <div>
+                <strong id="scanTitle">Scanning image with local OCR…</strong>
+                <p id="scanDetail">Detecting text, numbers, typography, colors, and reconstructing clean backgrounds.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Detected Fields & Style Properties -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <div class="sidebar-title-row">
+            <h2>Recognized Fields</h2>
+            <span id="fieldsCountBadge" class="count-badge">0</span>
+          </div>
+          <div class="search-row">
+            <input
+              id="fieldSearchInput"
+              class="input input-sm"
+              type="search"
+              placeholder="Filter detected text, amounts, dates…"
+              disabled
+            />
+          </div>
+          <div id="typeFilterBar" class="filter-chips" role="tablist" aria-label="Filter fields by type">
+            <button class="chip active" type="button" data-filter="all">All</button>
+            <button class="chip" type="button" data-filter="amount">Amounts</button>
+            <button class="chip" type="button" data-filter="datetime">Dates &amp; Times</button>
+            <button class="chip" type="button" data-filter="number">Numbers</button>
+            <button class="chip" type="button" data-filter="text">Text</button>
+          </div>
+        </div>
+
+        <!-- Fields List -->
+        <div id="fieldsList" class="fields-list">
+          <div class="fields-empty">
+            Upload an image or open a sample design to automatically detect editable text and numbers.
+          </div>
+        </div>
+
+        <!-- Selected Field Style & Layout Inspector -->
+        <div id="inspectorPanel" class="inspector-panel hidden">
+          <div class="inspector-header">
+            <div>
+              <h3>Field Appearance</h3>
+              <span id="inspectorMeta" class="inspector-meta"></span>
+            </div>
+            <button id="resetFieldBtn" class="btn btn-xs btn-ghost" type="button">Reset Field</button>
+          </div>
+
+          <div class="inspector-body">
+            <label class="prop-field prop-full">
+              <span>Text Content</span>
+              <input id="propText" class="input" type="text" autocomplete="off" />
+            </label>
+
+            <label class="prop-field">
+              <span>Font Family</span>
+              <select id="propFontFamily" class="input">
+                <option value="sans-serif">Sans-serif (Inter)</option>
+                <option value="serif">Serif (Georgia)</option>
+                <option value="monospace">Monospace (Mono)</option>
+              </select>
+            </label>
+
+            <label class="prop-field">
+              <span>Weight</span>
+              <select id="propFontWeight" class="input">
+                <option value="400">Regular (400)</option>
+                <option value="500">Medium (500)</option>
+                <option value="600">SemiBold (600)</option>
+                <option value="700">Bold (700)</option>
+              </select>
+            </label>
+
+            <label class="prop-field">
+              <span>Font Size (px)</span>
+              <input id="propFontSize" class="input" type="number" min="8" max="240" step="1" />
+            </label>
+
+            <label class="prop-field">
+              <span>Text Color</span>
+              <div class="color-control">
+                <input id="propColor" type="color" />
+                <input id="propColorHex" class="input input-mono" type="text" maxlength="7" />
+              </div>
+            </label>
+
+            <div class="prop-field">
+              <span>Alignment</span>
+              <div class="segmented" id="propAlignGroup">
+                <button type="button" data-align="left">Left</button>
+                <button type="button" data-align="center">Center</button>
+                <button type="button" data-align="right">Right</button>
+              </div>
+            </div>
+
+            <label class="prop-field">
+              <span>Background Patch</span>
+              <select id="propBgMode" class="input">
+                <option value="inpaint">Smart Inpaint</option>
+                <option value="solid">Solid Color</option>
+              </select>
+            </label>
+
+            <label class="prop-field">
+              <span>Offset X (px)</span>
+              <input id="propOffsetX" class="input" type="number" min="-300" max="300" step="1" />
+            </label>
+
+            <label class="prop-field">
+              <span>Offset Y (px)</span>
+              <input id="propOffsetY" class="input" type="number" min="-300" max="300" step="1" />
+            </label>
+
+            <label class="prop-field prop-full" id="solidBgRow">
+              <span>Background Fill Color</span>
+              <div class="color-control">
+                <input id="propBgColor" type="color" />
+                <input id="propBgColorHex" class="input input-mono" type="text" maxlength="7" />
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <!-- Compliance Notice Footer for Financial Designs -->
+        <div id="financialNotice" class="financial-notice hidden">
+          <strong>Financial / Payment Sample Protection Active</strong>
+          <p id="financialReason">
+            Payment and financial transaction designs remain visibly marked
+            <em>SAMPLE — NOT A REAL PAYMENT</em> in live previews and all PNG, JPG, and HTML exports.
+          </p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="static/fallback-data.js"></script>
+  <script src="static/app.js"></script>
+</body>
+</html>
