@@ -752,7 +752,75 @@ def _extract_leading_currency_icon(
     }
 
 
-def _estimate_font_size(text: str, tight_h: int, box_h: int) -> int:
+def _measure_cap_metrics(m_fg: np.ndarray, text: str) -> dict[str, Any] | None:
+    """Measure exact cap/digit height, baseline offset, and cap-band ink density directly from pixels.
+
+    Excludes descenders (such as commas, g, j, p, q, y) so font size and weight calibration match
+    the real digit/letter height accurately across fonts with different descender lengths.
+    """
+    h, w = m_fg.shape[:2]
+    has_cap_or_digit = any(ch.isupper() or ch.isdigit() or ch in "bdfhklt" for ch in text)
+    if not has_cap_or_digit or h < 8 or w < 6:
+        return None
+
+    col_ink = np.sum(m_fg > 0, axis=0)
+    runs: list[tuple[int, int]] = []
+    in_run = False
+    start = 0
+    for cx in range(w):
+        if col_ink[cx] > 0 and not in_run:
+            in_run = True
+            start = cx
+        elif col_ink[cx] == 0 and in_run:
+            in_run = False
+            runs.append((start, cx - 1))
+    if in_run:
+        runs.append((start, w - 1))
+
+    tall_runs: list[tuple[int, int, int]] = []
+    for rx1, rx2 in runs:
+        ys = np.where(m_fg[:, rx1 : rx2 + 1] > 0)[0]
+        if ys.size < 4:
+            continue
+        ry1, ry2 = int(ys.min()), int(ys.max())
+        rh = ry2 - ry1 + 1
+        if rh >= max(4, int(h * 0.42)):
+            tall_runs.append((ry1, ry2, rh))
+
+    if not tall_runs:
+        return None
+
+    min_top = min(r[0] for r in tall_runs)
+    top_tol = max(1, int(round(h * 0.08)))
+    cap_runs = [r for r in tall_runs if r[0] <= min_top + top_tol]
+    if not cap_runs:
+        cap_runs = tall_runs
+
+    cap_top = int(round(float(np.percentile([r[0] for r in cap_runs], 25))))
+    cap_bot = int(round(float(np.percentile([r[1] for r in cap_runs], 45))))
+    cap_h = max(6, cap_bot - cap_top + 1)
+
+    band = m_fg[cap_top : cap_bot + 1, :]
+    ink_density = float(np.mean(band > 0)) if band.size > 0 else 0.0
+
+    return {
+        "capTopOffset": cap_top,
+        "capHeight": cap_h,
+        "baselineOffset": cap_bot + 1,
+        "inkDensity": round(ink_density, 4),
+    }
+
+
+def _estimate_font_size(
+    text: str,
+    tight_h: int,
+    box_h: int,
+    cap_height: int | None = None,
+) -> int:
+    if cap_height is not None and cap_height >= 8:
+        est = float(cap_height) / 0.72
+        return max(10, int(round(est)))
+
     h_ref = tight_h if tight_h >= 7 else box_h
     has_descender = any(ch in "gjpqy$,()Q" for ch in text)
     has_ascender_or_upper = any(ch.isupper() or ch.isdigit() or ch in "bdfhklt!$€£¥/#" for ch in text)
@@ -947,9 +1015,16 @@ def _analyze_field_appearance(
         ]
         m_fg = _build_foreground_mask(m_roi, bg_rgb)
 
+    cap_metrics = _measure_cap_metrics(m_fg, editable_text)
+    ref_cap_h = cap_metrics["capHeight"] if cap_metrics else measure_box["height"]
     text_rgb = _sample_stroke_core_color(m_roi, m_fg, bg_rgb)
-    font_size = _estimate_font_size(editable_text, measure_box["height"], measure_box["height"])
-    font_weight = _estimate_font_weight(m_fg, measure_box["height"])
+    font_size = _estimate_font_size(
+        editable_text,
+        measure_box["height"],
+        measure_box["height"],
+        cap_height=cap_metrics["capHeight"] if cap_metrics else None,
+    )
+    font_weight = _estimate_font_weight(m_fg, ref_cap_h)
     font_family = _estimate_font_family(editable_text, m_fg)
 
     # Inpaint the FULL original region (including icon slot if present) so editing width cleanly shifts both
@@ -965,6 +1040,7 @@ def _analyze_field_appearance(
         "confidence": round(avg_conf, 1),
         "box": measure_box,
         "fullBox": full_box,
+        "capMetrics": cap_metrics,
         "currencyIcon": currency_icon,
         "style": {
             "fontFamily": font_family,

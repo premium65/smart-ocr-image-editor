@@ -243,6 +243,7 @@
       manual: Boolean(f.manual),
       box: { ...f.box },
       fullBox: f.fullBox ? { ...f.fullBox } : { ...f.box },
+      capMetrics: f.capMetrics ? { ...f.capMetrics } : null,
       currencyIcon: f.currencyIcon ? { ...f.currencyIcon } : null,
       patchBox: f.patchBox ? { ...f.patchBox } : null,
       patchDataUrl: f.patchDataUrl || null,
@@ -427,42 +428,156 @@
     }
   }
 
+  const weightProbeCanvas = document.createElement("canvas");
+  const weightProbeCtx = weightProbeCanvas.getContext("2d", { willReadFrequently: true });
+
+  function measureFontSizeForCapHeight(fontStack, weight, capProbeText, targetCapH) {
+    const probeSize = 100;
+    ctx.font = `${weight} ${probeSize}px ${fontStack}`;
+    const probe = ctx.measureText(capProbeText);
+    const measuredH =
+      (probe.actualBoundingBoxAscent || 0) + (probe.actualBoundingBoxDescent || 0);
+    if (measuredH <= 10) return null;
+    return (targetCapH / measuredH) * probeSize;
+  }
+
+  function measureTightTextSpan(context, text) {
+    const m = context.measureText(text);
+    if (
+      typeof m.actualBoundingBoxLeft === "number" &&
+      typeof m.actualBoundingBoxRight === "number"
+    ) {
+      // Spec: ink starts at x = -actualBoundingBoxLeft and ends at x = actualBoundingBoxRight
+      const inkLeft = -m.actualBoundingBoxLeft;
+      const inkWidth = m.actualBoundingBoxRight + m.actualBoundingBoxLeft;
+      if (inkWidth > 0) {
+        return { inkLeft, inkWidth, advanceWidth: m.width };
+      }
+    }
+    return { inkLeft: 0, inkWidth: m.width, advanceWidth: m.width };
+  }
+
+  function measureRenderedInkDensity(fontStack, weight, fontSize, scaleX, text, boxW, capH) {
+    if (!weightProbeCtx || capH < 10 || boxW < 8) return null;
+    const probeH = Math.min(44, Math.max(18, Math.round(capH)));
+    const s = probeH / capH;
+    const probeW = Math.max(8, Math.min(420, Math.round(boxW * s)));
+    weightProbeCanvas.width = probeW;
+    weightProbeCanvas.height = probeH;
+
+    weightProbeCtx.clearRect(0, 0, probeW, probeH);
+    weightProbeCtx.save();
+    weightProbeCtx.font = `${weight} ${fontSize * s}px ${fontStack}`;
+    weightProbeCtx.fillStyle = "#000000";
+    weightProbeCtx.textAlign = "left";
+    weightProbeCtx.textBaseline = "alphabetic";
+    const span = measureTightTextSpan(weightProbeCtx, text);
+    weightProbeCtx.translate(-span.inkLeft * scaleX, probeH);
+    if (Math.abs(scaleX - 1) > 0.005) {
+      weightProbeCtx.scale(scaleX, 1);
+    }
+    weightProbeCtx.fillText(text, 0, 0);
+    weightProbeCtx.restore();
+
+    const data = weightProbeCtx.getImageData(0, 0, probeW, probeH).data;
+    let ink = 0;
+    const total = probeW * probeH;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] >= 128) ink++;
+    }
+    return total > 0 ? ink / total : null;
+  }
+
   function calibrateFieldTypography(field) {
-    // Auto-calibrate fontSize and horizontal proportion against the exact original ink bounds
-    // using the browser's actual installed font metrics so edited letters match the real size closely.
+    // Auto-calibrate fontSize, fontWeight, and horizontal width directly against the real image's
+    // cap/digit height and ink density so edited letters match the original size and boldness on any OS.
     if (!field.originalText || !field.box || field.box.height < 8) return;
     const s = field.style;
     const fontStack = FONT_STACKS[s.fontFamily] || s.fontStack || FONT_STACKS["sans-serif"];
+    const cm = field.capMetrics;
 
     ctx.save();
-    const probeSize = 100;
-    ctx.font = `${s.fontWeight} ${probeSize}px ${fontStack}`;
-    const probe = ctx.measureText(field.originalText);
-    const measuredH =
-      (probe.actualBoundingBoxAscent || 0) + (probe.actualBoundingBoxDescent || 0);
+    if (cm && cm.capHeight >= 8) {
+      const capChars = field.originalText.replace(/[^A-Z0-9]/g, "");
+      const capProbe = capChars.length >= 2 ? capChars : "H8";
 
-    if (measuredH > 10) {
-      const exactSize = (field.box.height / measuredH) * probeSize;
-      const clamped = Math.max(
-        8,
-        Math.min(240, Math.max(s.fontSize * 0.68, Math.min(exactSize, s.fontSize * 1.35)))
-      );
-      const rounded = Math.round(clamped * 2) / 2;
-      s.fontSize = rounded;
+      const fitForWeight = (weight) => {
+        const exactSize = measureFontSizeForCapHeight(fontStack, weight, capProbe, cm.capHeight);
+        if (!exactSize) return null;
+        const clamped = Math.max(8, Math.min(240, exactSize));
+        const rounded = Math.round(clamped * 2) / 2;
+        ctx.font = `${weight} ${rounded}px ${fontStack}`;
+        ctx.textAlign = "left";
+        const span = measureTightTextSpan(ctx, field.originalText);
+        const renderedW = span.inkWidth;
+        const scaleX =
+          field.originalText.length >= 2 && renderedW > 8 && field.box.width > 8
+            ? Math.round(Math.max(0.84, Math.min(1.16, field.box.width / renderedW)) * 1000) / 1000
+            : 1;
+        return { weight, fontSize: rounded, scaleX };
+      };
 
-      // Measure horizontal width at calibrated fontSize to preserve original glyph proportions
-      ctx.font = `${s.fontWeight} ${rounded}px ${fontStack}`;
-      const mFinal = ctx.measureText(field.originalText);
-      const renderedW =
-        mFinal.actualBoundingBoxLeft !== undefined && mFinal.actualBoundingBoxRight !== undefined
-          ? Math.abs(mFinal.actualBoundingBoxLeft) + Math.abs(mFinal.actualBoundingBoxRight)
-          : mFinal.width;
+      let best = fitForWeight(s.fontWeight);
 
-      if (field.originalText.length >= 2 && renderedW > 8 && field.box.width > 8) {
-        const rawScaleX = field.box.width / renderedW;
-        s.scaleX = Math.round(Math.max(0.86, Math.min(1.14, rawScaleX)) * 1000) / 1000;
-      } else {
-        s.scaleX = 1;
+      // Calibrate fontWeight against the original cap-band ink density on the user's actual OS font
+      if (cm.capHeight >= 14 && cm.inkDensity > 0.08 && field.originalText.length >= 2) {
+        const candidates = [400, 500, 600, 700];
+        let bestErr = Infinity;
+        for (const w of candidates) {
+          const fit = fitForWeight(w);
+          if (!fit) continue;
+          const density = measureRenderedInkDensity(
+            fontStack,
+            w,
+            fit.fontSize,
+            fit.scaleX,
+            field.originalText,
+            field.box.width,
+            cm.capHeight
+          );
+          if (density === null) continue;
+          // Mild tie-breaker toward server-estimated weight when two OS weights render identically
+          const tieBreak = Math.abs(w - s.fontWeight) * 0.00008;
+          const err = Math.abs(density - cm.inkDensity) + tieBreak;
+          if (err < bestErr) {
+            bestErr = err;
+            best = fit;
+          }
+        }
+      }
+
+      if (best) {
+        s.fontWeight = best.weight;
+        s.fontSize = best.fontSize;
+        s.scaleX = best.scaleX;
+      }
+    } else {
+      const probeSize = 100;
+      ctx.font = `${s.fontWeight} ${probeSize}px ${fontStack}`;
+      const probe = ctx.measureText(field.originalText);
+      const measuredH =
+        (probe.actualBoundingBoxAscent || 0) + (probe.actualBoundingBoxDescent || 0);
+
+      if (measuredH > 10) {
+        const exactSize = (field.box.height / measuredH) * probeSize;
+        const clamped = Math.max(
+          8,
+          Math.min(240, Math.max(s.fontSize * 0.68, Math.min(exactSize, s.fontSize * 1.35)))
+        );
+        const rounded = Math.round(clamped * 2) / 2;
+        s.fontSize = rounded;
+
+        ctx.font = `${s.fontWeight} ${rounded}px ${fontStack}`;
+        ctx.textAlign = "left";
+        const spanFinal = measureTightTextSpan(ctx, field.originalText);
+        const renderedW = spanFinal.inkWidth;
+
+        if (field.originalText.length >= 2 && renderedW > 8 && field.box.width > 8) {
+          const rawScaleX = field.box.width / renderedW;
+          s.scaleX = Math.round(Math.max(0.84, Math.min(1.16, rawScaleX)) * 1000) / 1000;
+        } else {
+          s.scaleX = 1;
+        }
       }
     }
     ctx.restore();
@@ -492,6 +607,7 @@
       manual: false,
       box: { ...raw.box },
       fullBox: raw.fullBox ? { ...raw.fullBox } : { ...raw.box },
+      capMetrics: raw.capMetrics ? { ...raw.capMetrics } : null,
       currencyIcon: raw.currencyIcon ? { ...raw.currencyIcon } : null,
       patchBox: raw.patchBox ? { ...raw.patchBox } : { ...raw.box },
       patchDataUrl: raw.patchDataUrl || null,
@@ -735,17 +851,25 @@
         ? field.text.replace(/^[₹$€£¥*]\s*/, "")
         : field.text;
 
-    const baselineRef = field.originalText || renderText || "Mg";
-    const baseMetrics = targetCtx.measureText(baselineRef);
-    const ascent = baseMetrics.actualBoundingBoxAscent || s.fontSize * 0.72;
-    const descent = baseMetrics.actualBoundingBoxDescent || s.fontSize * 0.12;
-    const glyphHeight = ascent + descent;
-    const drawY = box.y + (box.height - glyphHeight) / 2 + ascent + field.offsetY;
+    let drawY;
+    if (field.capMetrics && field.capMetrics.baselineOffset > 0) {
+      const sizeDelta = s.fontSize - (field.originalStyle?.fontSize || s.fontSize);
+      drawY = box.y + field.capMetrics.baselineOffset + sizeDelta * 0.36 + field.offsetY;
+    } else {
+      const baselineRef = field.originalText || renderText || "Mg";
+      const baseMetrics = targetCtx.measureText(baselineRef);
+      const ascent = baseMetrics.actualBoundingBoxAscent || s.fontSize * 0.72;
+      const descent = baseMetrics.actualBoundingBoxDescent || s.fontSize * 0.12;
+      const glyphHeight = ascent + descent;
+      drawY = box.y + (box.height - glyphHeight) / 2 + ascent + field.offsetY;
+    }
 
     const metrics = targetCtx.measureText(renderText || "Mg");
 
     if (icon && iconImg) {
-      const scaledTextW = metrics.width * scaleX;
+      targetCtx.textAlign = "left";
+      const span = measureTightTextSpan(targetCtx, renderText || "0");
+      const scaledTextW = span.inkWidth * scaleX;
       const totalW = icon.width + icon.gap + scaledTextW;
       let groupLeft = fullBox.x + field.offsetX;
       if (s.align === "center") {
@@ -757,8 +881,8 @@
       const iconY = box.y + (icon.offsetY || 0) + field.offsetY;
       targetCtx.drawImage(iconImg, groupLeft, iconY, icon.width, icon.height);
 
-      const textLeft = groupLeft + icon.width + icon.gap;
-      targetCtx.textAlign = "left";
+      // Compensate for the font's left side-bearing so the visual gap from currency icon to first digit is exact
+      const textLeft = groupLeft + icon.width + icon.gap - span.inkLeft * scaleX;
       targetCtx.translate(textLeft, drawY);
       if (Math.abs(scaleX - 1) > 0.005) {
         targetCtx.scale(scaleX, 1);
@@ -885,14 +1009,10 @@
         if (isSelected) {
           targetCtx.strokeStyle = "#3b82f6";
           targetCtx.lineWidth = Math.max(1.8, 2 / state.zoom);
-          targetCtx.fillStyle = "rgba(59, 130, 246, 0.12)";
-          targetCtx.fillRect(rx, ry, rw, rh);
           targetCtx.strokeRect(rx, ry, rw, rh);
         } else if (isHovered) {
           targetCtx.strokeStyle = "#60a5fa";
           targetCtx.lineWidth = Math.max(1.4, 1.5 / state.zoom);
-          targetCtx.fillStyle = "rgba(96, 165, 250, 0.08)";
-          targetCtx.fillRect(rx, ry, rw, rh);
           targetCtx.strokeRect(rx, ry, rw, rh);
         } else if (modified) {
           targetCtx.strokeStyle = "rgba(16, 185, 129, 0.72)";
@@ -1371,6 +1491,7 @@
       manual: true,
       box: { x: rx, y: ry, width: rw, height: rh },
       fullBox: { x: rx, y: ry, width: rw, height: rh },
+      capMetrics: null,
       currencyIcon: null,
       patchBox,
       patchDataUrl,

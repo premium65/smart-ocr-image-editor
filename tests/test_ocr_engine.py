@@ -109,7 +109,10 @@ def test_rupee_currency_icon_and_exact_color_preservation():
     assert amount_field["currencyIcon"]["dataUrl"].startswith("data:image/png;base64,")
     assert amount_field["style"]["color"].lower() == "#1c232d"
     assert amount_field["style"]["align"] == "center"
-    assert 66 <= amount_field["style"]["fontSize"] <= 82
+    assert 66 <= amount_field["style"]["fontSize"] <= 84
+    assert amount_field["capMetrics"] is not None
+    # Cap height excludes the comma descender so edited digits match the original digit height exactly
+    assert amount_field["capMetrics"]["capHeight"] < amount_field["box"]["height"]
     assert result["financialDetection"]["requiresSampleWatermark"] is True
 
 
