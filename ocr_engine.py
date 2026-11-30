@@ -5,14 +5,37 @@ from __future__ import annotations
 import base64
 import io
 import math
+import os
 import re
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 import pytesseract
 from PIL import Image, ImageOps
+
+
+def configure_tesseract_binary() -> None:
+    """Auto-detect common Windows/macOS Tesseract install locations if not on PATH."""
+    if shutil.which("tesseract"):
+        return
+    candidates = [
+        Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+        Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Tesseract-OCR" / "tesseract.exe",
+        Path("/opt/homebrew/bin/tesseract"),
+        Path("/usr/local/bin/tesseract"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            pytesseract.pytesseract.tesseract_cmd = str(candidate)
+            return
+
+
+configure_tesseract_binary()
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
