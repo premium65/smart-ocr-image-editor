@@ -54,6 +54,12 @@ CURRENCY_RE = re.compile(
     re.IGNORECASE,
 )
 
+LEADING_CURRENCY_RE = re.compile(
+    r"^([₹$€£¥]|[*?§¢%#])\s*(\d[\d,]*(?:\.\d{1,2})?)$"
+)
+
+EXPLICIT_CURRENCY_SYMBOLS = {"₹", "$", "€", "£", "¥"}
+
 DATE_RE = re.compile(
     r"\b(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
     r"|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}"
@@ -105,6 +111,10 @@ STRONG_PAYMENT_PHRASES = (
 )
 
 FINANCIAL_KEYWORDS = (
+    "upi",
+    "rupee",
+    "rupees",
+    "inr",
     "payment",
     "paid",
     "receipt",
@@ -172,8 +182,12 @@ def rgb_to_hex(rgb: np.ndarray | tuple[int, int, int]) -> str:
 
 
 def encode_png_data_url(rgb_img: np.ndarray) -> str:
-    bgr = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2BGR)
-    ok, buf = cv2.imencode(".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+    if rgb_img.ndim == 3 and rgb_img.shape[2] == 4:
+        bgra = cv2.cvtColor(rgb_img, cv2.COLOR_RGBA2BGRA)
+        ok, buf = cv2.imencode(".png", bgra, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+    else:
+        bgr = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 6])
     if not ok:
         raise RuntimeError("Failed to encode image patch as PNG")
     b64 = base64.b64encode(buf.tobytes()).decode("ascii")
@@ -261,9 +275,24 @@ def _run_tesseract_words(
         except (TypeError, ValueError):
             conf = -1.0
 
+        x = float(data["left"][i]) / scale
+        y = float(data["top"][i]) / scale
+        w = float(data["width"][i]) / scale
+        h = float(data["height"][i]) / scale
+
+        # Unknown leading currency glyphs (like ₹ in eng.traineddata) often drag word confidence down
+        is_large_amount_token = bool(
+            h >= 20
+            and conf >= 0
+            and re.match(
+                r"^(?:[₹$€£¥*§¢?%#]?\s*\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|[₹$€£¥*§¢?%#]\s*\d[\d,]*(?:\.\d{1,2})?)$",
+                raw_text,
+            )
+        )
+
         # Filter obvious OCR noise and tiny graphic shapes (checkmarks, rounded corners)
         alnum_count = sum(ch.isalnum() for ch in raw_text)
-        if conf < 32:
+        if conf < 32 and not is_large_amount_token:
             continue
         if alnum_count == 0 and conf < 70:
             continue
@@ -272,11 +301,6 @@ def _run_tesseract_words(
                 continue
             if conf < 82:
                 continue
-
-        x = float(data["left"][i]) / scale
-        y = float(data["top"][i]) / scale
-        w = float(data["width"][i]) / scale
-        h = float(data["height"][i]) / scale
 
         if w < 4 or h < 8 or h > img_h * 0.6 or w > img_w * 0.98:
             continue
@@ -541,17 +565,191 @@ def _estimate_font_family(text: str, fg_mask: np.ndarray) -> str:
 def _estimate_font_weight(fg_mask: np.ndarray, tight_h: int) -> int:
     if tight_h <= 0 or np.count_nonzero(fg_mask) < 12:
         return 400
-    dist = cv2.distanceTransform((fg_mask > 0).astype(np.uint8), cv2.DIST_L2, 3)
+    dist = cv2.distanceTransform((fg_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
     nonzero = dist[dist > 0]
     if nonzero.size == 0:
         return 400
-    stroke_diameter = float(np.percentile(nonzero, 80)) * 2.0
+    # Use upper-mid percentile of distance transform (avoids spikes at stroke intersections like '8')
+    stroke_diameter = float(np.percentile(nonzero, 68)) * 2.0
     ratio = stroke_diameter / max(float(tight_h), 1.0)
-    if ratio >= 0.148:
+    if ratio >= 0.165:
         return 700
-    if ratio >= 0.112:
+    if ratio >= 0.125:
         return 600
+    if ratio >= 0.095:
+        return 500
     return 400
+
+
+def _sample_stroke_core_color(
+    roi_rgb: np.ndarray,
+    fg_mask: np.ndarray,
+    bg_rgb: np.ndarray,
+) -> np.ndarray:
+    """Sample true glyph ink color from the interior stroke core, avoiding anti-aliased edge bleed."""
+    if np.count_nonzero(fg_mask) < 4:
+        lum = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
+        return np.array([255, 255, 255] if lum < 128 else [20, 20, 24], dtype=np.float32)
+
+    dist_tf = cv2.distanceTransform((fg_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+    max_d = float(np.max(dist_tf))
+    # Use deeper stroke core on large glyphs, and full foreground ridge on thin small glyphs
+    if max_d >= 2.2:
+        core_mask = dist_tf >= max(1.2, max_d * 0.58)
+        sample_pixels = roi_rgb[core_mask] if np.count_nonzero(core_mask) >= 8 else roi_rgb[fg_mask > 0]
+    else:
+        sample_pixels = roi_rgb[fg_mask > 0]
+
+    dists = np.linalg.norm(sample_pixels.astype(np.float32) - bg_rgb.astype(np.float32), axis=1)
+    # Top contrast ridge avoids anti-aliased background blending on both thin and bold strokes
+    pct = 60 if max_d >= 2.2 else 82
+    cutoff = float(np.percentile(dists, pct))
+    pure_ink = sample_pixels[dists >= cutoff]
+    return np.median(pure_ink if pure_ink.size >= 3 else sample_pixels, axis=0)
+
+
+def _extract_leading_currency_icon(
+    rgb_img: np.ndarray,
+    full_box: tuple[int, int, int, int],
+    bg_rgb: np.ndarray,
+    text: str,
+    doc_text_lower: str,
+) -> dict[str, Any] | None:
+    """Separate and preserve the exact pixel bitmap of a leading currency icon (e.g. ₹, $, €, £).
+
+    Prevents OCR symbol misreads (such as ₹ -> *) and preserves custom currency icons pixel-for-pixel
+    when the user edits the numeric amount.
+    """
+    clean = text.strip()
+    m = LEADING_CURRENCY_RE.match(clean)
+    dropped_symbol_mode = False
+    if m:
+        raw_sym, numeric_part = m.group(1), m.group(2)
+        is_explicit = raw_sym in EXPLICIT_CURRENCY_SYMBOLS
+        looks_like_money = (
+            "," in numeric_part
+            or "." in numeric_part
+            or any(
+                kw in doc_text_lower
+                for kw in ("rupee", "rupees", "inr", "upi", "paid", "payment", "total", "amount", "price", "transfer", "@ybl", "@ok", "@paytm")
+            )
+        )
+        if not is_explicit and not looks_like_money:
+            return None
+    elif re.match(r"^\d[\d,]*(?:\.\d{1,2})?$", clean):
+        # Case 2: Tesseract dropped an unrecognized leading currency icon (e.g. ₹) from the text string
+        # while still including the icon's pixels inside the OCR bounding box.
+        raw_sym = ""
+        numeric_part = clean
+        is_explicit = False
+        dropped_symbol_mode = True
+    else:
+        return None
+
+    fx, fy, fw, fh = full_box
+    roi = rgb_img[fy : fy + fh, fx : fx + fw]
+    fg_mask = _build_foreground_mask(roi, bg_rgb)
+    col_ink = np.sum(fg_mask > 0, axis=0)
+    if col_ink.size < 10:
+        return None
+
+    # Identify distinct horizontal ink runs (separated by empty columns)
+    runs: list[tuple[int, int]] = []
+    in_run = False
+    run_start = 0
+    for cx in range(fw):
+        if col_ink[cx] > 0 and not in_run:
+            in_run = True
+            run_start = cx
+        elif col_ink[cx] == 0 and in_run:
+            in_run = False
+            runs.append((run_start, cx - 1))
+    if in_run:
+        runs.append((run_start, fw - 1))
+
+    if len(runs) < 2:
+        return None
+
+    if dropped_symbol_mode:
+        # Must have strictly more ink runs than transcribed numeric characters (1 extra leading icon run)
+        expected_digit_runs = len(numeric_part.replace(" ", ""))
+        if len(runs) != expected_digit_runs + 1:
+            return None
+
+    icon_start, icon_end = runs[0]
+    digits_start = runs[1][0]
+
+    # Ensure icon width is reasonable (not spanning the whole number)
+    if icon_end >= int(fw * 0.45):
+        return None
+
+    if digits_start >= fw - 3:
+        return None
+
+    # Compute tight vertical bounds for icon and digits independently
+    icon_mask = fg_mask[:, icon_start : icon_end + 1]
+    iy, ix = np.where(icon_mask > 0)
+    digits_mask = fg_mask[:, digits_start:]
+    dy, dx = np.where(digits_mask > 0)
+    if iy.size < 6 or dy.size < 8:
+        return None
+
+    ic_x1 = fx + icon_start + int(ix.min())
+    ic_y1 = fy + int(iy.min())
+    ic_x2 = fx + icon_start + int(ix.max()) + 1
+    ic_y2 = fy + int(iy.max()) + 1
+
+    dg_x1 = fx + digits_start + int(dx.min())
+    dg_y1 = fy + int(dy.min())
+    dg_x2 = fx + digits_start + int(dx.max()) + 1
+    dg_y2 = fy + int(dy.max()) + 1
+
+    # Build clean RGBA transparent sprite of the original currency icon (1px padding for crisp AA edges)
+    img_h, img_w = rgb_img.shape[:2]
+    sx1 = max(0, ic_x1 - 1)
+    sy1 = max(0, ic_y1 - 1)
+    sx2 = min(img_w, ic_x2 + 1)
+    sy2 = min(img_h, ic_y2 + 1)
+
+    sprite_rgb = rgb_img[sy1:sy2, sx1:sx2].astype(np.float32)
+    diff = np.linalg.norm(sprite_rgb - bg_rgb.astype(np.float32), axis=2)
+    # Normalize alpha smoothly from background distance and un-premultiply edges for crisp compositing
+    max_diff = max(float(np.percentile(diff, 96)), 35.0)
+    low_cut = max(14.0, max_diff * 0.12)
+    high_cut = max(low_cut + 12.0, max_diff * 0.58)
+    alpha = np.clip((diff - low_cut) / (high_cut - low_cut), 0.0, 1.0)
+    safe_alpha = np.where(alpha > 0.08, alpha, 1.0)[..., None]
+    unpremul_rgb = np.where(
+        (alpha > 0.08)[..., None],
+        np.clip((sprite_rgb - (1.0 - alpha[..., None]) * bg_rgb.astype(np.float32)) / safe_alpha, 0, 255),
+        sprite_rgb,
+    )
+    rgba = np.dstack([unpremul_rgb, alpha * 255.0]).astype(np.uint8)
+
+    normalized_sym = raw_sym
+    if not is_explicit:
+        if any(kw in doc_text_lower for kw in ("rupee", "rupees", "inr", "@ybl", "@ok", "@paytm")):
+            normalized_sym = "₹"
+        else:
+            normalized_sym = ""
+
+    return {
+        "numericText": numeric_part,
+        "digitsBox": {
+            "x": dg_x1,
+            "y": dg_y1,
+            "width": max(1, dg_x2 - dg_x1),
+            "height": max(1, dg_y2 - dg_y1),
+        },
+        "icon": {
+            "symbol": normalized_sym,
+            "dataUrl": encode_png_data_url(rgba),
+            "width": int(sx2 - sx1),
+            "height": int(sy2 - sy1),
+            "gap": max(1, int(dg_x1 - sx2)),
+            "offsetY": int(sy1 - dg_y1),
+        },
+    }
 
 
 def _estimate_font_size(text: str, tight_h: int, box_h: int) -> int:
@@ -575,12 +773,14 @@ def _estimate_font_size(text: str, tight_h: int, box_h: int) -> int:
 
 def _refine_alignments(fields: list[dict[str, Any]], img_w: int) -> None:
     """Detect column-level left/right alignment before falling back to centered heuristic."""
-    left_edges = [f["box"]["x"] for f in fields]
-    right_edges = [f["box"]["x"] + f["box"]["width"] for f in fields]
+    boxes = [f.get("fullBox") or f["box"] for f in fields]
+    left_edges = [b["x"] for b in boxes]
+    right_edges = [b["x"] + b["width"] for b in boxes]
 
     for idx, field in enumerate(fields):
-        x = field["box"]["x"]
-        w = field["box"]["width"]
+        b = boxes[idx]
+        x = b["x"]
+        w = b["width"]
         right = x + w
         left_peers = sum(1 for j, lx in enumerate(left_edges) if j != idx and abs(lx - x) <= 8)
         right_peers = sum(1 for j, rx in enumerate(right_edges) if j != idx and abs(rx - right) <= 8)
@@ -676,6 +876,7 @@ def _analyze_field_appearance(
     rgb_img: np.ndarray,
     group: list[WordBox],
     index: int,
+    doc_text_lower: str = "",
 ) -> tuple[dict[str, Any], np.ndarray, tuple[int, int, int, int]]:
     img_h, img_w = rgb_img.shape[:2]
     text = " ".join(w.text for w in group).strip()
@@ -709,41 +910,62 @@ def _analyze_field_appearance(
     else:
         tight_x, tight_y, tight_w, tight_h = x1, y1, w, h
 
-    # Sample interior text color (erode to avoid anti-aliased edge bleed)
-    eroded = cv2.erode(fg_mask, np.ones((2, 2), np.uint8), iterations=1)
-    sample_mask = eroded if np.count_nonzero(eroded) >= 10 else fg_mask
-    fg_pixels = inner_roi[sample_mask > 0]
-    if fg_pixels.size >= 3:
-        # Take pixels in the upper 60% of color distance from background for crisp ink hue
-        dists = np.linalg.norm(fg_pixels.astype(np.float32) - bg_rgb.astype(np.float32), axis=1)
-        cutoff = float(np.percentile(dists, 40))
-        strong_fg = fg_pixels[dists >= cutoff]
-        text_rgb = np.median(strong_fg if strong_fg.size >= 3 else fg_pixels, axis=0)
+    # Check if this field has a leading currency icon (e.g. ₹, $, €, £ or misread * before money digits)
+    currency_split = _extract_leading_currency_icon(
+        rgb_img,
+        (tight_x, tight_y, tight_w, tight_h),
+        bg_rgb,
+        text,
+        doc_text_lower,
+    )
+
+    full_box = {
+        "x": tight_x,
+        "y": tight_y,
+        "width": tight_w,
+        "height": tight_h,
+    }
+
+    if currency_split is not None:
+        editable_text = currency_split["numericText"]
+        measure_box = currency_split["digitsBox"]
+        currency_icon = currency_split["icon"]
+        field_type = "amount"
+        m_roi = rgb_img[
+            measure_box["y"] : measure_box["y"] + measure_box["height"],
+            measure_box["x"] : measure_box["x"] + measure_box["width"],
+        ]
+        m_fg = _build_foreground_mask(m_roi, bg_rgb)
     else:
-        lum = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
-        text_rgb = np.array([255, 255, 255] if lum < 128 else [20, 20, 24], dtype=np.float32)
+        editable_text = text
+        measure_box = full_box
+        currency_icon = None
+        field_type = classify_field_type(text)
+        m_roi = rgb_img[
+            measure_box["y"] : measure_box["y"] + measure_box["height"],
+            measure_box["x"] : measure_box["x"] + measure_box["width"],
+        ]
+        m_fg = _build_foreground_mask(m_roi, bg_rgb)
 
-    font_size = _estimate_font_size(text, tight_h, h)
-    font_weight = _estimate_font_weight(fg_mask, tight_h)
-    font_family = _estimate_font_family(text, fg_mask)
-    field_type = classify_field_type(text)
+    text_rgb = _sample_stroke_core_color(m_roi, m_fg, bg_rgb)
+    font_size = _estimate_font_size(editable_text, measure_box["height"], measure_box["height"])
+    font_weight = _estimate_font_weight(m_fg, measure_box["height"])
+    font_family = _estimate_font_family(editable_text, m_fg)
 
+    # Inpaint the FULL original region (including icon slot if present) so editing width cleanly shifts both
     patch_info = inpaint_region(rgb_img, tight_x, tight_y, tight_w, tight_h)
     patch_mask = patch_info.pop("_mask")
     patch_bounds = patch_info.pop("_patchBounds")
 
     field = {
         "id": f"field-{index + 1}",
-        "text": text,
-        "originalText": text,
+        "text": editable_text,
+        "originalText": editable_text,
         "type": field_type,
         "confidence": round(avg_conf, 1),
-        "box": {
-            "x": tight_x,
-            "y": tight_y,
-            "width": tight_w,
-            "height": tight_h,
-        },
+        "box": measure_box,
+        "fullBox": full_box,
+        "currencyIcon": currency_icon,
         "style": {
             "fontFamily": font_family,
             "fontStack": FONT_STACKS[font_family],
@@ -787,11 +1009,14 @@ def analyze_image(raw_bytes: bytes, uploaded: bool = True) -> dict[str, Any]:
 
     groups = _group_words_into_fields(merged)
 
+    doc_text_lower = " ".join(" ".join(w.text for w in grp) for grp in groups).lower()
     fields: list[dict[str, Any]] = []
     global_mask = np.zeros((img_h, img_w), dtype=np.uint8)
 
     for idx, grp in enumerate(groups):
-        field, patch_mask, (px1, py1, px2, py2) = _analyze_field_appearance(rgb_img, grp, idx)
+        field, patch_mask, (px1, py1, px2, py2) = _analyze_field_appearance(
+            rgb_img, grp, idx, doc_text_lower=doc_text_lower
+        )
         fields.append(field)
         global_mask[py1:py2, px1:px2] = np.maximum(global_mask[py1:py2, px1:px2], patch_mask)
 

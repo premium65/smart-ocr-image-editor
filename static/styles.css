@@ -879,6 +879,35 @@ kbd {
   border-color: var(--accent);
 }
 
+.field-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.currency-prefix-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 31px;
+  padding: 0 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: #34d399;
+  font-weight: 700;
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.currency-prefix-chip img {
+  max-height: 18px;
+  max-width: 18px;
+  object-fit: contain;
+  display: block;
+}
+
 /* Inspector */
 .inspector-panel {
   border-top: 1px solid var(--border-subtle);

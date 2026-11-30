@@ -242,6 +242,8 @@
       confidence: f.confidence,
       manual: Boolean(f.manual),
       box: { ...f.box },
+      fullBox: f.fullBox ? { ...f.fullBox } : { ...f.box },
+      currencyIcon: f.currencyIcon ? { ...f.currencyIcon } : null,
       patchBox: f.patchBox ? { ...f.patchBox } : null,
       patchDataUrl: f.patchDataUrl || null,
       offsetX: f.offsetX,
@@ -261,7 +263,7 @@
     const o = field.originalStyle;
     return (
       s.fontFamily !== o.fontFamily ||
-      s.fontSize !== o.fontSize ||
+      Math.abs(Number(s.fontSize) - Number(o.fontSize)) > 0.05 ||
       s.fontWeight !== o.fontWeight ||
       s.color.toLowerCase() !== o.color.toLowerCase() ||
       s.align !== o.align ||
@@ -411,10 +413,60 @@
             .catch(() => {})
         );
       }
+      const iconUrl = field.currencyIcon?.dataUrl;
+      if (iconUrl && !state.patchImages.has(iconUrl)) {
+        tasks.push(
+          loadImageFromSrc(iconUrl)
+            .then((img) => state.patchImages.set(iconUrl, img))
+            .catch(() => {})
+        );
+      }
     }
     if (tasks.length) {
       await Promise.all(tasks);
     }
+  }
+
+  function calibrateFieldTypography(field) {
+    // Auto-calibrate fontSize and horizontal proportion against the exact original ink bounds
+    // using the browser's actual installed font metrics so edited letters match the real size closely.
+    if (!field.originalText || !field.box || field.box.height < 8) return;
+    const s = field.style;
+    const fontStack = FONT_STACKS[s.fontFamily] || s.fontStack || FONT_STACKS["sans-serif"];
+
+    ctx.save();
+    const probeSize = 100;
+    ctx.font = `${s.fontWeight} ${probeSize}px ${fontStack}`;
+    const probe = ctx.measureText(field.originalText);
+    const measuredH =
+      (probe.actualBoundingBoxAscent || 0) + (probe.actualBoundingBoxDescent || 0);
+
+    if (measuredH > 10) {
+      const exactSize = (field.box.height / measuredH) * probeSize;
+      const clamped = Math.max(
+        8,
+        Math.min(240, Math.max(s.fontSize * 0.68, Math.min(exactSize, s.fontSize * 1.35)))
+      );
+      const rounded = Math.round(clamped * 2) / 2;
+      s.fontSize = rounded;
+
+      // Measure horizontal width at calibrated fontSize to preserve original glyph proportions
+      ctx.font = `${s.fontWeight} ${rounded}px ${fontStack}`;
+      const mFinal = ctx.measureText(field.originalText);
+      const renderedW =
+        mFinal.actualBoundingBoxLeft !== undefined && mFinal.actualBoundingBoxRight !== undefined
+          ? Math.abs(mFinal.actualBoundingBoxLeft) + Math.abs(mFinal.actualBoundingBoxRight)
+          : mFinal.width;
+
+      if (field.originalText.length >= 2 && renderedW > 8 && field.box.width > 8) {
+        const rawScaleX = field.box.width / renderedW;
+        s.scaleX = Math.round(Math.max(0.86, Math.min(1.14, rawScaleX)) * 1000) / 1000;
+      } else {
+        s.scaleX = 1;
+      }
+    }
+    ctx.restore();
+    field.originalStyle = { ...s };
   }
 
   function normalizeFieldFromServer(raw) {
@@ -428,9 +480,10 @@
       backgroundColor: raw.style?.backgroundColor || "#ffffff",
       backgroundUniform: Boolean(raw.style?.backgroundUniform),
       align: raw.style?.align || "left",
+      scaleX: 1,
     };
 
-    return {
+    const field = {
       id: raw.id,
       text: raw.text,
       originalText: raw.originalText ?? raw.text,
@@ -438,6 +491,8 @@
       confidence: raw.confidence ?? 95,
       manual: false,
       box: { ...raw.box },
+      fullBox: raw.fullBox ? { ...raw.fullBox } : { ...raw.box },
+      currencyIcon: raw.currencyIcon ? { ...raw.currencyIcon } : null,
       patchBox: raw.patchBox ? { ...raw.patchBox } : { ...raw.box },
       patchDataUrl: raw.patchDataUrl || null,
       offsetX: 0,
@@ -446,6 +501,9 @@
       style: { ...style },
       originalStyle: { ...style },
     };
+
+    calibrateFieldTypography(field);
+    return field;
   }
 
   function applyAnalysisResult(analysis, { preserveSamplePolicy = false } = {}) {
@@ -661,13 +719,56 @@
   function drawFieldText(targetCtx, field) {
     const s = field.style;
     const fontStack = FONT_STACKS[s.fontFamily] || s.fontStack || FONT_STACKS["sans-serif"];
+    const scaleX = s.scaleX || 1;
+    const box = field.box;
+    const fullBox = field.fullBox || box;
+
     targetCtx.save();
     targetCtx.font = `${s.fontWeight} ${s.fontSize}px ${fontStack}`;
     targetCtx.fillStyle = s.color;
     targetCtx.textBaseline = "alphabetic";
-    targetCtx.textAlign = s.align || "left";
 
-    const box = field.box;
+    const icon = field.currencyIcon;
+    const iconImg = icon?.dataUrl ? state.patchImages.get(icon.dataUrl) : null;
+    const renderText =
+      icon && iconImg && /^[₹$€£¥*]\s*/.test(field.text)
+        ? field.text.replace(/^[₹$€£¥*]\s*/, "")
+        : field.text;
+
+    const baselineRef = field.originalText || renderText || "Mg";
+    const baseMetrics = targetCtx.measureText(baselineRef);
+    const ascent = baseMetrics.actualBoundingBoxAscent || s.fontSize * 0.72;
+    const descent = baseMetrics.actualBoundingBoxDescent || s.fontSize * 0.12;
+    const glyphHeight = ascent + descent;
+    const drawY = box.y + (box.height - glyphHeight) / 2 + ascent + field.offsetY;
+
+    const metrics = targetCtx.measureText(renderText || "Mg");
+
+    if (icon && iconImg) {
+      const scaledTextW = metrics.width * scaleX;
+      const totalW = icon.width + icon.gap + scaledTextW;
+      let groupLeft = fullBox.x + field.offsetX;
+      if (s.align === "center") {
+        groupLeft = fullBox.x + (fullBox.width - totalW) / 2 + field.offsetX;
+      } else if (s.align === "right") {
+        groupLeft = fullBox.x + fullBox.width - totalW + field.offsetX;
+      }
+
+      const iconY = box.y + (icon.offsetY || 0) + field.offsetY;
+      targetCtx.drawImage(iconImg, groupLeft, iconY, icon.width, icon.height);
+
+      const textLeft = groupLeft + icon.width + icon.gap;
+      targetCtx.textAlign = "left";
+      targetCtx.translate(textLeft, drawY);
+      if (Math.abs(scaleX - 1) > 0.005) {
+        targetCtx.scale(scaleX, 1);
+      }
+      targetCtx.fillText(renderText, 0, 0);
+      targetCtx.restore();
+      return;
+    }
+
+    targetCtx.textAlign = s.align || "left";
     let drawX = box.x + field.offsetX;
     if (s.align === "center") {
       drawX = box.x + box.width / 2 + field.offsetX;
@@ -675,14 +776,11 @@
       drawX = box.x + box.width + field.offsetX;
     }
 
-    // Optically center the glyph ink inside the original bounding box
-    const metrics = targetCtx.measureText(field.text || "Mg");
-    const ascent = metrics.actualBoundingBoxAscent || s.fontSize * 0.72;
-    const descent = metrics.actualBoundingBoxDescent || s.fontSize * 0.12;
-    const glyphHeight = ascent + descent;
-    const drawY = box.y + (box.height - glyphHeight) / 2 + ascent + field.offsetY;
-
-    targetCtx.fillText(field.text, drawX, drawY);
+    targetCtx.translate(drawX, drawY);
+    if (Math.abs(scaleX - 1) > 0.005) {
+      targetCtx.scale(scaleX, 1);
+    }
+    targetCtx.fillText(renderText, 0, 0);
     targetCtx.restore();
   }
 
@@ -777,10 +875,11 @@
         if (!state.showGuides && !isSelected && !isHovered) continue;
 
         const pad = 3;
-        const rx = field.box.x + field.offsetX - pad;
-        const ry = field.box.y + field.offsetY - pad;
-        const rw = field.box.width + pad * 2;
-        const rh = field.box.height + pad * 2;
+        const guideBox = field.fullBox || field.box;
+        const rx = guideBox.x + field.offsetX - pad;
+        const ry = guideBox.y + field.offsetY - pad;
+        const rw = guideBox.width + pad * 2;
+        const rh = guideBox.height + pad * 2;
 
         targetCtx.save();
         if (isSelected) {
@@ -990,7 +1089,26 @@
       });
 
       item.appendChild(top);
-      item.appendChild(input);
+      if (field.currencyIcon) {
+        const wrap = document.createElement("div");
+        wrap.className = "field-input-wrap";
+        const chip = document.createElement("span");
+        chip.className = "currency-prefix-chip";
+        chip.title = "Original currency icon is preserved automatically";
+        if (field.currencyIcon.symbol) {
+          chip.textContent = field.currencyIcon.symbol;
+        } else if (field.currencyIcon.dataUrl) {
+          const iconPreview = document.createElement("img");
+          iconPreview.src = field.currencyIcon.dataUrl;
+          iconPreview.alt = "Currency icon";
+          chip.appendChild(iconPreview);
+        }
+        wrap.appendChild(chip);
+        wrap.appendChild(input);
+        item.appendChild(wrap);
+      } else {
+        item.appendChild(input);
+      }
       el.fieldsList.appendChild(item);
     }
   }
@@ -1051,7 +1169,7 @@
     const field = state.fields.find((f) => f.id === fieldId);
     if (!field) return;
     field.text = newText;
-    field.type = classifyFieldType(newText || field.originalText);
+    field.type = field.currencyIcon ? "amount" : classifyFieldType(newText || field.originalText);
 
     if (syncSidebarInput) {
       const node = el.fieldsList.querySelector(
@@ -1109,7 +1227,7 @@
       if (state.selectedFieldId === fieldId) state.selectedFieldId = null;
     } else {
       field.text = field.originalText;
-      field.type = classifyFieldType(field.originalText);
+      field.type = field.currencyIcon ? "amount" : classifyFieldType(field.originalText);
       field.style = { ...field.originalStyle };
       field.offsetX = 0;
       field.offsetY = 0;
@@ -1241,6 +1359,7 @@
       backgroundColor: bgColor,
       backgroundUniform: true,
       align: "left",
+      scaleX: 1,
     };
 
     const field = {
@@ -1251,6 +1370,8 @@
       confidence: 100,
       manual: true,
       box: { x: rx, y: ry, width: rw, height: rh },
+      fullBox: { x: rx, y: ry, width: rw, height: rh },
+      currencyIcon: null,
       patchBox,
       patchDataUrl,
       offsetX: 0,
@@ -1382,10 +1503,11 @@
         const safeWeight = [400, 500, 600, 700].includes(Number(s.fontWeight))
           ? Number(s.fontWeight)
           : 400;
-        const left = Math.round(f.box.x + f.offsetX);
-        const top = Math.round(f.box.y + f.offsetY);
-        const minW = Math.max(Math.round(f.box.width), 20);
-        const minH = Math.max(Math.round(f.box.height), 14);
+        const layoutBox = f.fullBox || f.box;
+        const left = Math.round(layoutBox.x + f.offsetX);
+        const top = Math.round(layoutBox.y + f.offsetY);
+        const minW = Math.max(Math.round(layoutBox.width), 20);
+        const minH = Math.max(Math.round(layoutBox.height), 14);
         const justify =
           safeAlign === "center" ? "center" : safeAlign === "right" ? "flex-end" : "flex-start";
 
@@ -1401,6 +1523,14 @@
           `text-align:${safeAlign}`,
           `justify-content:${justify}`,
         ].join(";");
+
+        if (f.currencyIcon?.dataUrl) {
+          const ic = f.currencyIcon;
+          const gapPx = Math.max(1, Math.round(ic.gap || 2));
+          const icW = Math.max(4, Math.round(ic.width || 14));
+          const icH = Math.max(4, Math.round(ic.height || 14));
+          return `      <div class="editable-layer" style="${escapeHtml(styleAttr)};gap:${gapPx}px" data-field-id="${escapeHtml(f.id)}" data-field-type="${escapeHtml(f.type)}"><img src="${ic.dataUrl}" alt="" width="${icW}" height="${icH}" style="display:block;flex-shrink:0;pointer-events:none;user-select:none;" /><span contenteditable="true" spellcheck="false" style="outline:none;">${escapeHtml(f.text)}</span></div>`;
+        }
 
         return `      <div class="editable-layer" contenteditable="true" spellcheck="false" data-field-id="${escapeHtml(f.id)}" data-field-type="${escapeHtml(f.type)}" style="${escapeHtml(styleAttr)}">${escapeHtml(f.text)}</div>`;
       })
@@ -1533,11 +1663,12 @@ ${financialLockedBanner}
     // Check in reverse order so smaller/newer overlapping boxes win cleanly
     for (let i = state.fields.length - 1; i >= 0; i--) {
       const f = state.fields[i];
+      const b = f.fullBox || f.box;
       const pad = 6;
-      const x1 = f.box.x + f.offsetX - pad;
-      const y1 = f.box.y + f.offsetY - pad;
-      const x2 = x1 + f.box.width + pad * 2;
-      const y2 = y1 + f.box.height + pad * 2;
+      const x1 = b.x + f.offsetX - pad;
+      const y1 = b.y + f.offsetY - pad;
+      const x2 = x1 + b.width + pad * 2;
+      const y2 = y1 + b.height + pad * 2;
       if (px >= x1 && px <= x2 && py >= y1 && py <= y2) {
         return f;
       }

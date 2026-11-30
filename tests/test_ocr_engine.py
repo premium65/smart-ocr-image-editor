@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 import app as flask_app
 from ocr_engine import analyze_image, classify_field_type, detect_financial_document
@@ -33,13 +33,18 @@ def test_analyze_payment_sample_detects_fields_and_financial_safeguard():
     assert result["cleanBaseDataUrl"].startswith("data:image/png;base64,")
 
     texts = [f["text"] for f in result["fields"]]
-    assert any("$248.50" in t for t in texts)
+    assert any("248.50" in t for t in texts)
     assert any("Nov 30, 2026" in t for t in texts)
     assert any("04:15 PM" in t for t in texts)
     assert any("TXN-8841209" in t for t in texts)
 
-    amount_field = next(f for f in result["fields"] if "$248.50" in f["text"])
+    amount_field = next(f for f in result["fields"] if "248.50" in f["text"])
     assert amount_field["type"] == "amount"
+    assert amount_field["text"] == "248.50"
+    assert amount_field["currencyIcon"] is not None
+    assert amount_field["currencyIcon"]["symbol"] == "$"
+    assert amount_field["currencyIcon"]["dataUrl"].startswith("data:image/png;base64,")
+    assert amount_field["style"]["color"].lower() == "#0f172a"
     assert 48 <= amount_field["style"]["fontSize"] <= 66
     assert amount_field["patchDataUrl"].startswith("data:image/png;base64,")
 
@@ -60,7 +65,7 @@ def test_analyze_dark_gradient_poster_detects_light_text():
     assert any("Future of Visual" in t for t in texts)
     assert any("Dec 14, 2026" in t for t in texts)
     assert any("09:30 AM" in t for t in texts)
-    assert any("$149.00" in t for t in texts)
+    assert any("149.00" in t for t in texts)
 
     hero = next(f for f in result["fields"] if "Future of Visual" in f["text"])
     # Hero text is white (#ffffff)
@@ -79,8 +84,33 @@ def test_analyze_product_card_and_webp_jpeg_formats():
             assert result["height"] == 620
             assert result["financialDetection"]["isFinancial"] is False
             texts = [f["text"] for f in result["fields"]]
-            assert any("$699.00" in t for t in texts)
+            assert any("699.00" in t for t in texts)
             assert any("AL-4092" in t for t in texts)
+
+
+def test_rupee_currency_icon_and_exact_color_preservation():
+    img = Image.new("RGB", (760, 1000), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font_sm = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
+    font_lg = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 76)
+
+    draw.text((240, 120), "q251146045@ybl", fill=(31, 41, 55), font=font_sm)
+    draw.text((230, 260), "₹8,500", fill=(28, 35, 45), font=font_lg)
+    draw.text((130, 390), "Eight Thousand Five Hundred Rupees", fill=(71, 85, 105), font=font_sm)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    result = analyze_image(buf.getvalue(), uploaded=True)
+
+    amount_field = next(f for f in result["fields"] if f["text"] == "8,500")
+    assert amount_field["type"] == "amount"
+    assert amount_field["currencyIcon"] is not None
+    assert amount_field["currencyIcon"]["symbol"] == "₹"
+    assert amount_field["currencyIcon"]["dataUrl"].startswith("data:image/png;base64,")
+    assert amount_field["style"]["color"].lower() == "#1c232d"
+    assert amount_field["style"]["align"] == "center"
+    assert 66 <= amount_field["style"]["fontSize"] <= 82
+    assert result["financialDetection"]["requiresSampleWatermark"] is True
 
 
 def test_financial_detector_rules():
