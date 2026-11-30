@@ -193,6 +193,49 @@ body {
   color: #ffffff;
 }
 
+.btn-save {
+  background: linear-gradient(180deg, #10b981, #059669);
+  border-color: #34d399;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.btn-save:hover:not(:disabled) {
+  background: linear-gradient(180deg, #34d399, #10b981);
+  color: #ffffff;
+}
+
+.save-changes-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: rgba(16, 185, 129, 0.12);
+  border-top: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.save-changes-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.save-changes-info strong {
+  font-size: 12.5px;
+  color: #6ee7b7;
+}
+
+.save-changes-info span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.save-changes-actions {
+  flex-shrink: 0;
+}
+
 .btn-ghost {
   background: transparent;
   color: var(--text-secondary);

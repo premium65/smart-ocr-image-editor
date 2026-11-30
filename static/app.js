@@ -135,6 +135,11 @@
     exportPngBtn: document.getElementById("exportPngBtn"),
     exportJpgBtn: document.getElementById("exportJpgBtn"),
     exportHtmlBtn: document.getElementById("exportHtmlBtn"),
+    saveChangesBtn: document.getElementById("saveChangesBtn"),
+    saveChangesLabel: document.getElementById("saveChangesLabel"),
+    saveChangesBar: document.getElementById("saveChangesBar"),
+    saveChangesCount: document.getElementById("saveChangesCount"),
+    sidebarSaveBtn: document.getElementById("sidebarSaveBtn"),
     alertBanner: document.getElementById("alertBanner"),
     alertMessage: document.getElementById("alertMessage"),
     alertDismiss: document.getElementById("alertDismiss"),
@@ -1077,6 +1082,22 @@
     el.exportPngBtn.disabled = !hasImg || state.isScanning;
     el.exportJpgBtn.disabled = !hasImg || state.isScanning;
     el.exportHtmlBtn.disabled = !hasImg || state.isScanning;
+
+    const canSave = hasImg && !state.isScanning && modifiedCount > 0;
+    if (el.saveChangesBtn) {
+      el.saveChangesBtn.classList.toggle("hidden", !canSave);
+      el.saveChangesBtn.disabled = !canSave;
+    }
+    if (el.saveChangesLabel) {
+      el.saveChangesLabel.textContent = modifiedCount > 0 ? `Save (${modifiedCount})` : "Save";
+    }
+    if (el.saveChangesBar) {
+      el.saveChangesBar.classList.toggle("hidden", !canSave);
+    }
+    if (el.saveChangesCount) {
+      el.saveChangesCount.textContent =
+        modifiedCount === 1 ? "1 edit ready to save" : `${modifiedCount} edits ready to save`;
+    }
     el.fieldSearchInput.disabled = !hasImg;
     el.rescanBtn.disabled = !hasImg || state.isScanning || !state.backendAvailable;
 
@@ -1797,6 +1818,14 @@ ${financialLockedBanner}
     return null;
   }
 
+  function saveEditedImage() {
+    if (!state.imageEl || state.isScanning) return;
+    closeInlineCanvasEditor(true);
+    pushHistory(true);
+    const isJpg = /\.(jpe?g)$/i.test(state.fileName || "");
+    exportRaster(isJpg ? "jpg" : "png");
+  }
+
   function bindEvents() {
     el.uploadBtn.addEventListener("click", () => el.fileInput.click());
     el.dropzoneBrowseBtn.addEventListener("click", (evt) => {
@@ -1894,6 +1923,8 @@ ${financialLockedBanner}
     el.exportPngBtn.addEventListener("click", () => exportRaster("png"));
     el.exportJpgBtn.addEventListener("click", () => exportRaster("jpg"));
     el.exportHtmlBtn.addEventListener("click", exportEditableHtml);
+    if (el.saveChangesBtn) el.saveChangesBtn.addEventListener("click", saveEditedImage);
+    if (el.sidebarSaveBtn) el.sidebarSaveBtn.addEventListener("click", saveEditedImage);
 
     // Filter chips & search
     el.typeFilterBar.querySelectorAll(".chip").forEach((chip) => {
@@ -2068,6 +2099,14 @@ ${financialLockedBanner}
         state.drawCurrent = null;
         updateToolbarState();
         renderCanvas();
+        return;
+      }
+
+      if (mod && evt.key.toLowerCase() === "s") {
+        if (state.imageEl && !state.isScanning) {
+          evt.preventDefault();
+          saveEditedImage();
+        }
         return;
       }
 

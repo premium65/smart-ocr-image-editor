@@ -80,6 +80,14 @@
 
       <div class="topbar-right">
         <div class="export-group">
+          <button id="saveChangesBtn" class="btn btn-save hidden" type="button" title="Save edited image (Ctrl+S)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <polyline points="17 21 17 13 7 13 7 21" />
+              <polyline points="7 3 7 8 15 8" />
+            </svg>
+            <span id="saveChangesLabel">Save</span>
+          </button>
           <button id="exportPngBtn" class="btn btn-secondary" type="button" disabled>PNG</button>
           <button id="exportJpgBtn" class="btn btn-secondary" type="button" disabled>JPG</button>
           <button id="exportHtmlBtn" class="btn btn-accent" type="button" disabled>Editable HTML</button>
@@ -327,6 +335,17 @@
                 <input id="propBgColorHex" class="input input-mono" type="text" maxlength="7" />
               </div>
             </label>
+          </div>
+        </div>
+
+        <!-- Quick Save Bar (appears automatically after editing any field) -->
+        <div id="saveChangesBar" class="save-changes-bar hidden">
+          <div class="save-changes-info">
+            <strong id="saveChangesCount">1 change ready</strong>
+            <span>Download your edited image or press Ctrl+S</span>
+          </div>
+          <div class="save-changes-actions">
+            <button id="sidebarSaveBtn" class="btn btn-save btn-sm" type="button">Save Image</button>
           </div>
         </div>
 
